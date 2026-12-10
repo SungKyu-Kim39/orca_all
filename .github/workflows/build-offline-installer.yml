@@ -1,0 +1,130 @@
+name: Build Offline Orca Windows x64 Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      orca_version:
+        description: "Orca release tag (e.g. v1.4.304) or 'latest'"
+        required: true
+        default: "latest"
+        type: string
+      glab_version:
+        description: "GitLab CLI (glab) release tag (e.g. v1.138.0) or 'latest'"
+        required: true
+        default: "latest"
+        type: string
+      publish_release:
+        description: "Publish the built .exe as a GitHub Release"
+        required: true
+        default: true
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - "installer/**"
+      - "scripts/**"
+      - ".github/workflows/build-offline-installer.yml"
+  pull_request:
+    paths:
+      - "installer/**"
+      - "scripts/**"
+      - ".github/workflows/build-offline-installer.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  syntax-check:
+    name: Validate NSIS Script
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NSIS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis
+
+      - name: Run NSIS syntax check
+        run: bash scripts/build.sh --syntax-check
+
+  build-bundle:
+    name: Build Windows x64 Single Offline Installer
+    if: github.event_name == 'workflow_dispatch'
+    needs: syntax-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis curl jq unzip openssl
+
+      - name: Build single offline installer (.exe)
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORCA_VERSION: ${{ inputs.orca_version }}
+          GLAB_VERSION: ${{ inputs.glab_version }}
+        run: bash scripts/build.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.installer_filename }}
+          path: |
+            ${{ steps.build.outputs.installer_path }}
+            ${{ steps.build.outputs.checksum_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORCA_TAG: ${{ steps.build.outputs.orca_tag }}
+          GLAB_TAG: ${{ steps.build.outputs.glab_tag }}
+          INSTALLER_PATH: ${{ steps.build.outputs.installer_path }}
+          CHECKSUM_PATH: ${{ steps.build.outputs.checksum_path }}
+          INSTALLER_FILENAME: ${{ steps.build.outputs.installer_filename }}
+        run: |
+          RELEASE_TAG="bundle-${ORCA_TAG}-glab-${GLAB_TAG}"
+          RELEASE_TITLE="Orca Offline Bundle (${ORCA_TAG} + glab ${GLAB_TAG}) - Windows x64"
+          SHA_VALUE="$(awk '{print $1}' "${CHECKSUM_PATH}")"
+
+          cat > release-notes.md <<EOF
+          ## Orca 폐쇄망 통합 오프라인 설치파일 (Windows x64 / Non-WSL)
+
+          인터넷 연결이 없는 폐쇄망 Windows x64 PC에서 아래 기능을 단일 실행파일로 한 번에 설치합니다.
+
+          ### 포함 구성
+          - **Orca Desktop ${ORCA_TAG}** (공식 Windows x64 설치파일 — 내장 Chromium 브라우저, \`agent-browser\`, Windows Computer Use \`runtime.ps1\` 포함)
+          - **Orca CLI PATH 등록 및 오프라인 에이전트 스킬 자동 설치** (\`Qwen Code\`, \`OpenCode\` 공용 경로 \`%USERPROFILE%\.agents\skills\` + 감지된 에이전트):
+            - \`orchestration\` (에이전트 오케스트레이션)
+            - \`orca-cli\` (에이전트 브라우저 사용 / Orca 브라우저 사용)
+            - \`orca-computer-use\` (컴퓨터 사용)
+          - **GitLab CLI (glab ${GLAB_TAG})** + PATH 등록 + 폐쇄망용 환경변수(\`GLAB_CHECK_UPDATE=false\`, \`GLAB_SEND_TELEMETRY=false\`) + 사내 GitLab 로그인 도우미
+
+          ### 무결성 검증 (SHA256)
+          \`\`\`text
+          ${SHA_VALUE}  ${INSTALLER_FILENAME}
+          \`\`\`
+
+          ### 폐쇄망 설치 방법
+          - 일반 GUI 설치: \`${INSTALLER_FILENAME}\` 더블클릭 (관리자 권한 불필요)
+          - 무인(사일런트) 설치: \`${INSTALLER_FILENAME} /S\`
+          - 사내 GitLab 로그인: 시작 메뉴 → **Orca 오프라인 번들** → **사내 GitLab 로그인 설정**
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${INSTALLER_PATH}" "${CHECKSUM_PATH}" --clobber
+            gh release edit "${RELEASE_TAG}" --title "${RELEASE_TITLE}" --notes-file release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" \
+              "${INSTALLER_PATH}" \
+              "${CHECKSUM_PATH}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md
+          fi
